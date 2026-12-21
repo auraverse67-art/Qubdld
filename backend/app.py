@@ -1,10 +1,12 @@
 import os
 import re
 import json
+import time
 import tempfile
 import shutil
 import socket
 import ipaddress
+from threading import Lock
 from urllib.parse import urlparse, urljoin
 from flask import Flask, request, jsonify, Response, send_file, after_this_request
 import requests
@@ -45,12 +47,52 @@ MEDIA_EXT_REGEX = re.compile(
     re.IGNORECASE
 )
 
+AUTHOR_TIME_REGEX = re.compile(
+    r'([@A-Za-z0-9_.-]{2,30})\s*[·•∙⋅]\s*\d+\s*[smhdw]\b'
+)
+
+AUTHOR_BLACKLIST = {
+    "quibbles", "anonymous", "null", "undefined", "log", "save",
+    "views", "votes", "likes", "comments", "share", "reply",
+    "follow", "following", "followers", "post", "posts", "more",
+}
+
+# ---------- tiny in-memory TTL cache ----------
+_EXTRACT_CACHE = {}
+_CACHE_TTL = 180
+_cache_lock = Lock()
+
+
+def cache_get(key):
+    with _cache_lock:
+        item = _EXTRACT_CACHE.get(key)
+        if not item:
+            return None
+        ts, val = item
+        if time.time() - ts > _CACHE_TTL:
+            _EXTRACT_CACHE.pop(key, None)
+            return None
+        return val
+
+
+def cache_set(key, val):
+    with _cache_lock:
+        if len(_EXTRACT_CACHE) > 200:
+            try:
+                oldest = min(_EXTRACT_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                _EXTRACT_CACHE.pop(oldest, None)
+            except Exception:
+                pass
+        _EXTRACT_CACHE[key] = (time.time(), val)
+
+
 @app.after_request
 def add_cors_headers(response):
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type"
     return response
+
 
 def is_safe_remote_url(url: str) -> bool:
     try:
@@ -72,6 +114,7 @@ def is_safe_remote_url(url: str) -> bool:
     except Exception:
         return False
 
+
 def validate_post_url(url: str):
     p = urlparse(url.strip())
     host = (p.hostname or "").lower()
@@ -83,6 +126,7 @@ def validate_post_url(url: str):
         return False
     return is_safe_remote_url(url)
 
+
 def classify_media(url: str) -> str:
     clean = url.split("?")[0].lower()
     if clean.endswith((".mp4", ".m4v", ".webm", ".mov")):
@@ -93,9 +137,11 @@ def classify_media(url: str) -> str:
         return "image"
     return "file"
 
+
 def looks_like_avatar(url: str) -> bool:
     low = url.lower()
     return any(k in low for k in ("avatar", "/icons/", "emoji", "favicon", "logo", "poster-"))
+
 
 def walk_json_for_media(obj, found, depth=0):
     if depth > 12:
@@ -121,6 +167,7 @@ def walk_json_for_media(obj, found, depth=0):
     elif isinstance(obj, list):
         for item in obj:
             walk_json_for_media(item, found, depth + 1)
+
 
 def extract_media_from_html(html: str, base_url: str):
     found = []
@@ -187,54 +234,6 @@ def extract_media_from_html(html: str, base_url: str):
     cleaned.sort(key=lambda m: order.get(m["type"], 3))
     return cleaned
 
-def extract_media_with_playwright(post_url: str):
-    if not PLAYWRIGHT_AVAILABLE:
-        return []
-    captured = []
-
-    def handle_response(response):
-        try:
-            url = response.url
-            ctype = (response.headers.get("content-type") or "").lower()
-            low = url.split("?")[0].lower()
-            if (
-                ctype.startswith("video/")
-                or ctype.startswith("application/vnd.apple.mpegurl")
-                or low.endswith((".mp4", ".m4v", ".webm", ".mov", ".m3u8"))
-            ):
-                captured.append(url)
-        except Exception:
-            pass
-
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=["--no-sandbox", "--disable-dev-shm-usage", "--single-process"]
-            )
-            page = browser.new_page(
-                user_agent=HEADERS["User-Agent"],
-                extra_http_headers={"Referer": "https://quibblesapp.com/"}
-            )
-            page.on("response", handle_response)
-            page.goto(post_url, wait_until="networkidle", timeout=30000)
-            page.wait_for_timeout(2000)
-            browser.close()
-    except Exception:
-        pass
-
-    results = []
-    seen = set()
-    for u in captured:
-        if u in seen:
-            continue
-        seen.add(u)
-        results.append({
-            "url": u,
-            "type": classify_media(u),
-            "avatar_like": False,
-        })
-    return results
 
 def extract_meta_info(html: str):
     soup = BeautifulSoup(html, "html.parser")
@@ -249,6 +248,209 @@ def extract_meta_info(html: str):
         if key in ("og:description", "description") and tag.get("content"):
             desc = tag["content"]
     return {"title": title, "description": desc}
+
+
+# ---------------- AUTHOR EXTRACTION ----------------
+
+def extract_author_from_text(text):
+    if not text:
+        return ""
+    m = AUTHOR_TIME_REGEX.search(text)
+    if m:
+        val = m.group(1).strip().lstrip("@")
+        if val and val.lower() not in AUTHOR_BLACKLIST:
+            return "@" + val
+    return ""
+
+
+def extract_author_from_html(html: str, meta: dict):
+    soup = BeautifulSoup(html, "html.parser")
+
+    for script in soup.find_all("script"):
+        text = script.string or script.get_text() or ""
+        if not text.strip():
+            continue
+        for key in ("author", "username", "user", "handle", "creator"):
+            m = re.search(r'"%s"\s*:\s*"([@A-Za-z0-9_.-]{2,40})"' % key, text, re.I)
+            if m:
+                val = m.group(1).strip().lstrip("@")
+                if val and val.lower() not in AUTHOR_BLACKLIST:
+                    return "@" + val
+        found = extract_author_from_text(text)
+        if found:
+            return found
+
+    for tag in soup.find_all(attrs=True):
+        for attr, val in tag.attrs.items():
+            al = attr.lower()
+            if al in ("data-author", "data-username", "data-user", "data-creator"):
+                v = val if isinstance(val, str) else ""
+                v = v.strip().lstrip("@")
+                if v and re.match(r'^[A-Za-z0-9_.-]{2,30}$', v) and v.lower() not in AUTHOR_BLACKLIST:
+                    return "@" + v
+
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+
+    visible = soup.get_text(" ", strip=True)
+    found = extract_author_from_text(visible)
+    if found:
+        return found
+
+    combined = (meta.get("description") or "") + " " + (meta.get("title") or "")
+    found = extract_author_from_text(combined)
+    if found:
+        return found
+
+    m = re.search(r'(?:by|posted by|author[: ]+)\s*@?([A-Za-z0-9_.-]{2,30})', combined, re.I)
+    if m:
+        val = m.group(1).strip()
+        if val.lower() not in AUTHOR_BLACKLIST:
+            return "@" + val
+
+    return ""
+
+
+# ---------------- OPTIMIZED PLAYWRIGHT ----------------
+
+def extract_media_with_playwright(post_url: str):
+    """Fast capture: blocks heavy assets, exits as soon as a media URL is seen.
+    Returns (media_list, body_text, rendered_html)."""
+    if not PLAYWRIGHT_AVAILABLE:
+        return [], "", ""
+
+    captured = []
+    body_text = ""
+    rendered_html = ""
+    state = {"found": False}
+
+    def on_request(req):
+        try:
+            u = req.url
+            low = u.split("?")[0].lower()
+            rt = req.resource_type
+            if rt == "media" or low.endswith((".mp4", ".m4v", ".webm", ".mov", ".m3u8")):
+                if u not in captured:
+                    captured.append(u)
+                    state["found"] = True
+        except Exception:
+            pass
+
+    def route_handler(route):
+        try:
+            rt = route.request.resource_type
+            if rt in ("image", "font", "stylesheet", "media"):
+                route.abort()
+            else:
+                route.continue_()
+        except Exception:
+            try:
+                route.continue_()
+            except Exception:
+                pass
+
+    js_has_video = """
+    () => {
+      const v = document.querySelector('video');
+      if (!v) return false;
+      if (v.currentSrc || v.src) return true;
+      const s = v.querySelector('source');
+      return !!(s && s.src);
+    }
+    """
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--single-process",
+                    "--disable-gpu",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                ],
+            )
+            ctx = browser.new_context(
+                user_agent=HEADERS["User-Agent"],
+                extra_http_headers={"Referer": "https://quibblesapp.com/"},
+            )
+            page = ctx.new_page()
+            page.route("**/*", route_handler)
+            page.on("request", on_request)
+
+            page.goto(post_url, wait_until="domcontentloaded", timeout=20000)
+
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not state["found"]:
+                page.wait_for_timeout(120)
+                try:
+                    if page.evaluate(js_has_video):
+                        state["found"] = True
+                except Exception:
+                    pass
+
+            try:
+                rendered_html = page.content() or ""
+            except Exception:
+                rendered_html = ""
+            try:
+                body_text = page.inner_text("body") or ""
+            except Exception:
+                body_text = ""
+
+            browser.close()
+    except Exception:
+        pass
+
+    results = []
+    seen = set()
+    for u in captured:
+        if u in seen:
+            continue
+        seen.add(u)
+        results.append({"url": u, "type": classify_media(u), "avatar_like": False})
+    return results, body_text, rendered_html
+
+
+def fetch_author_with_playwright(post_url: str) -> str:
+    if not PLAYWRIGHT_AVAILABLE:
+        return ""
+    text = ""
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--single-process", "--disable-gpu"],
+            )
+            ctx = browser.new_context(
+                user_agent=HEADERS["User-Agent"],
+                extra_http_headers={"Referer": "https://quibblesapp.com/"},
+            )
+            page = ctx.new_page()
+
+            def route_handler(route):
+                try:
+                    if route.request.resource_type in ("image", "font", "stylesheet", "media"):
+                        route.abort()
+                    else:
+                        route.continue_()
+                except Exception:
+                    pass
+
+            page.route("**/*", route_handler)
+            page.goto(post_url, wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_timeout(1200)
+            try:
+                text = page.inner_text("body") or ""
+            except Exception:
+                text = ""
+            browser.close()
+    except Exception:
+        pass
+    return extract_author_from_text(text)
+
 
 def try_ytdlp_info(post_url: str):
     if not yt_dlp:
@@ -280,19 +482,25 @@ def try_ytdlp_info(post_url: str):
         pass
     return results
 
+
+# ---------------- ROUTES ----------------
+
 @app.route("/")
 def root():
     return jsonify({"status": "Quibbles Media Saver Backend is running", "ok": True})
 
+
 @app.route("/healthz")
 def healthz():
     return "ok", 200
+
 
 @app.route("/api/extract", methods=["POST", "OPTIONS"])
 def api_extract():
     if request.method == "OPTIONS":
         return "", 204
 
+    t0 = time.time()
     data = request.get_json(silent=True) or {}
     url = (data.get("url") or "").strip()
 
@@ -302,8 +510,15 @@ def api_extract():
             "error": "Please enter a valid public link like https://quibblesapp.com/post/..."
         }), 400
 
+    cached = cache_get(url)
+    if cached:
+        out = dict(cached)
+        out["cached"] = True
+        out["elapsed_ms"] = int((time.time() - t0) * 1000)
+        return jsonify(out)
+
     try:
-        r = requests.get(url, headers=HEADERS, timeout=20)
+        r = requests.get(url, headers=HEADERS, timeout=15)
         r.raise_for_status()
         html = r.text
     except Exception as e:
@@ -311,44 +526,63 @@ def api_extract():
 
     media = extract_media_from_html(html, url)
     meta = extract_meta_info(html)
+    author = extract_author_from_html(html, meta)
 
     has_video = any(m["type"] in ("video", "hls") for m in media)
+    pw_text = ""
 
     if not has_video and PLAYWRIGHT_AVAILABLE:
-        pw_media = extract_media_with_playwright(url)
+        pw_media, pw_text, pw_html = extract_media_with_playwright(url)
         seen = {m["url"] for m in media}
         for m in pw_media:
             if m["url"] not in seen:
                 seen.add(m["url"])
                 media.append(m)
+        if pw_html:
+            for m in extract_media_from_html(pw_html, url):
+                if m["url"] not in seen:
+                    seen.add(m["url"])
+                    media.append(m)
+            pw_meta = extract_meta_info(pw_html)
+            if not meta.get("title") and pw_meta.get("title"):
+                meta["title"] = pw_meta["title"]
+            if not meta.get("description") and pw_meta.get("description"):
+                meta["description"] = pw_meta["description"]
         has_video = any(m["type"] in ("video", "hls") for m in media)
 
     if not has_video:
-        ytdlp_urls = try_ytdlp_info(url)
         seen = {m["url"] for m in media}
-        for u in ytdlp_urls:
+        for u in try_ytdlp_info(url):
             if u not in seen:
                 seen.add(u)
-                media.append({
-                    "url": u,
-                    "type": classify_media(u),
-                    "avatar_like": False,
-                })
+                media.append({"url": u, "type": classify_media(u), "avatar_like": False})
+
+    if not author and pw_text:
+        author = extract_author_from_text(pw_text)
+    if not author and PLAYWRIGHT_AVAILABLE and not pw_text:
+        author = fetch_author_with_playwright(url)
 
     order = {"video": 0, "hls": 0, "image": 1, "file": 2}
     media.sort(key=lambda m: order.get(m["type"], 3))
     has_hls = any(m["type"] == "hls" for m in media)
 
-    return jsonify({
+    result = {
         "ok": True,
         "post_url": url,
         "title": meta.get("title", ""),
         "description": meta.get("description", ""),
+        "author": author,
         "media": media,
         "has_hls": has_hls,
         "ffmpeg_available": bool(FFMPEG_PATH),
         "playwright_available": PLAYWRIGHT_AVAILABLE,
-    })
+    }
+    cache_set(url, result)
+
+    out = dict(result)
+    out["elapsed_ms"] = int((time.time() - t0) * 1000)
+    return jsonify(out)
+
 
 @app.route("/api/download")
 def api_download():
@@ -389,6 +623,7 @@ def api_download():
     except Exception as e:
         return f"Download failed: {e}", 502
 
+
 @app.route("/api/proxy")
 def api_proxy():
     media_url = request.args.get("url", "").strip()
@@ -413,6 +648,7 @@ def api_proxy():
         )
     except Exception as e:
         return f"Proxy failed: {e}", 502
+
 
 @app.route("/api/ytdlp")
 def api_ytdlp():
@@ -464,6 +700,7 @@ def api_ytdlp():
     except Exception as e:
         shutil.rmtree(tmpdir, ignore_errors=True)
         return f"yt-dlp failed: {e}", 502
+
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
