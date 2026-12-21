@@ -5,11 +5,8 @@ import tempfile
 import shutil
 import socket
 import ipaddress
-from urllib.parse import urlparse, urljoin, quote
-from flask import (
-    Flask, request, jsonify, Response,
-    render_template_string, send_file, after_this_request
-)
+from urllib.parse import urlparse, urljoin
+from flask import Flask, request, jsonify, Response, send_file, after_this_request
 import requests
 from bs4 import BeautifulSoup
 
@@ -23,6 +20,12 @@ try:
     FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
 except Exception:
     FFMPEG_PATH = None
+
+try:
+    from playwright.sync_api import sync_playwright
+    PLAYWRIGHT_AVAILABLE = True
+except Exception:
+    PLAYWRIGHT_AVAILABLE = False
 
 app = Flask(__name__)
 
@@ -42,6 +45,12 @@ MEDIA_EXT_REGEX = re.compile(
     re.IGNORECASE
 )
 
+@app.after_request
+def add_cors_headers(response):
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return response
 
 def is_safe_remote_url(url: str) -> bool:
     try:
@@ -53,7 +62,6 @@ def is_safe_remote_url(url: str) -> bool:
             return False
         if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
             return False
-
         infos = socket.getaddrinfo(host, None)
         for info in infos:
             ip_str = info[4][0]
@@ -63,7 +71,6 @@ def is_safe_remote_url(url: str) -> bool:
         return True
     except Exception:
         return False
-
 
 def validate_post_url(url: str):
     p = urlparse(url.strip())
@@ -76,7 +83,6 @@ def validate_post_url(url: str):
         return False
     return is_safe_remote_url(url)
 
-
 def classify_media(url: str) -> str:
     clean = url.split("?")[0].lower()
     if clean.endswith((".mp4", ".m4v", ".webm", ".mov")):
@@ -87,11 +93,9 @@ def classify_media(url: str) -> str:
         return "image"
     return "file"
 
-
 def looks_like_avatar(url: str) -> bool:
     low = url.lower()
-    return any(k in low for k in ("avatar", "/icons/", "emoji", "favicon", "logo"))
-
+    return any(k in low for k in ("avatar", "/icons/", "emoji", "favicon", "logo", "poster-"))
 
 def walk_json_for_media(obj, found, depth=0):
     if depth > 12:
@@ -118,12 +122,10 @@ def walk_json_for_media(obj, found, depth=0):
         for item in obj:
             walk_json_for_media(item, found, depth + 1)
 
-
 def extract_media_from_html(html: str, base_url: str):
     found = []
     soup = BeautifulSoup(html, "html.parser")
 
-    # 1. Meta tags
     meta_props = [
         "og:video", "og:video:url", "og:video:secure_url",
         "og:video:type", "og:image", "og:image:url",
@@ -135,7 +137,6 @@ def extract_media_from_html(html: str, base_url: str):
             if key == prop and tag.get("content"):
                 found.append(tag["content"])
 
-    # 2. <video> / <source>
     for video in soup.find_all("video"):
         if video.get("src"):
             found.append(video["src"])
@@ -145,25 +146,22 @@ def extract_media_from_html(html: str, base_url: str):
             if source.get("src"):
                 found.append(source["src"])
 
-    # 3. JSON-LD / embedded JSON scripts
     for script in soup.find_all("script"):
         stype = (script.get("type") or "").lower()
         sid = (script.get("id") or "").lower()
         text = script.string or script.get_text() or ""
         if not text.strip():
             continue
-        if "json" in stype or "next_data" in sid or "initial" in sid:
+        if "json" in stype or "next_data" in sid or "initial" in sid or "__next_f" in text:
             try:
                 data = json.loads(text)
                 walk_json_for_media(data, found)
             except Exception:
                 pass
 
-    # 4. Regex fallback on unescaped HTML
     unescaped = html.replace("\\/", "/").replace("\\u0026", "&")
     found.extend(MEDIA_EXT_REGEX.findall(unescaped))
 
-    # 5. Normalize and dedupe
     cleaned = []
     seen = set()
     for u in found:
@@ -181,16 +179,62 @@ def extract_media_from_html(html: str, base_url: str):
             "avatar_like": looks_like_avatar(full),
         })
 
-    # Prefer non-avatar media; if all are avatar-like, keep them
     non_avatar = [m for m in cleaned if not m["avatar_like"]]
     if non_avatar:
         cleaned = non_avatar
 
-    # Sort: video/hls first, then image
     order = {"video": 0, "hls": 0, "image": 1, "file": 2}
     cleaned.sort(key=lambda m: order.get(m["type"], 3))
     return cleaned
 
+def extract_media_with_playwright(post_url: str):
+    if not PLAYWRIGHT_AVAILABLE:
+        return []
+    captured = []
+
+    def handle_response(response):
+        try:
+            url = response.url
+            ctype = (response.headers.get("content-type") or "").lower()
+            low = url.split("?")[0].lower()
+            if (
+                ctype.startswith("video/")
+                or ctype.startswith("application/vnd.apple.mpegurl")
+                or low.endswith((".mp4", ".m4v", ".webm", ".mov", ".m3u8"))
+            ):
+                captured.append(url)
+        except Exception:
+            pass
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--single-process"]
+            )
+            page = browser.new_page(
+                user_agent=HEADERS["User-Agent"],
+                extra_http_headers={"Referer": "https://quibblesapp.com/"}
+            )
+            page.on("response", handle_response)
+            page.goto(post_url, wait_until="networkidle", timeout=30000)
+            page.wait_for_timeout(2000)
+            browser.close()
+    except Exception:
+        pass
+
+    results = []
+    seen = set()
+    for u in captured:
+        if u in seen:
+            continue
+        seen.add(u)
+        results.append({
+            "url": u,
+            "type": classify_media(u),
+            "avatar_like": False,
+        })
+    return results
 
 def extract_meta_info(html: str):
     soup = BeautifulSoup(html, "html.parser")
@@ -205,7 +249,6 @@ def extract_meta_info(html: str):
         if key in ("og:description", "description") and tag.get("content"):
             desc = tag["content"]
     return {"title": title, "description": desc}
-
 
 def try_ytdlp_info(post_url: str):
     if not yt_dlp:
@@ -237,16 +280,19 @@ def try_ytdlp_info(post_url: str):
         pass
     return results
 
-
-# ---------------- ROUTES ----------------
+@app.route("/")
+def root():
+    return jsonify({"status": "Quibbles Media Saver Backend is running", "ok": True})
 
 @app.route("/healthz")
 def healthz():
     return "ok", 200
 
-
-@app.route("/api/extract", methods=["POST"])
+@app.route("/api/extract", methods=["POST", "OPTIONS"])
 def api_extract():
+    if request.method == "OPTIONS":
+        return "", 204
+
     data = request.get_json(silent=True) or {}
     url = (data.get("url") or "").strip()
 
@@ -266,11 +312,20 @@ def api_extract():
     media = extract_media_from_html(html, url)
     meta = extract_meta_info(html)
 
-    # If nothing found, try yt-dlp generic extractor
-    ytdlp_urls = []
-    if not media:
+    has_video = any(m["type"] in ("video", "hls") for m in media)
+
+    if not has_video and PLAYWRIGHT_AVAILABLE:
+        pw_media = extract_media_with_playwright(url)
+        seen = {m["url"] for m in media}
+        for m in pw_media:
+            if m["url"] not in seen:
+                seen.add(m["url"])
+                media.append(m)
+        has_video = any(m["type"] in ("video", "hls") for m in media)
+
+    if not has_video:
         ytdlp_urls = try_ytdlp_info(url)
-        seen = set()
+        seen = {m["url"] for m in media}
         for u in ytdlp_urls:
             if u not in seen:
                 seen.add(u)
@@ -280,7 +335,8 @@ def api_extract():
                     "avatar_like": False,
                 })
 
-    # Also indicate if HLS present so user can use server-side yt-dlp
+    order = {"video": 0, "hls": 0, "image": 1, "file": 2}
+    media.sort(key=lambda m: order.get(m["type"], 3))
     has_hls = any(m["type"] == "hls" for m in media)
 
     return jsonify({
@@ -291,8 +347,8 @@ def api_extract():
         "media": media,
         "has_hls": has_hls,
         "ffmpeg_available": bool(FFMPEG_PATH),
+        "playwright_available": PLAYWRIGHT_AVAILABLE,
     })
-
 
 @app.route("/api/download")
 def api_download():
@@ -314,11 +370,7 @@ def api_download():
 
     try:
         upstream = requests.get(
-            media_url,
-            headers=HEADERS,
-            stream=True,
-            timeout=30,
-            allow_redirects=True
+            media_url, headers=HEADERS, stream=True, timeout=30, allow_redirects=True
         )
         upstream.raise_for_status()
 
@@ -336,7 +388,6 @@ def api_download():
         )
     except Exception as e:
         return f"Download failed: {e}", 502
-
 
 @app.route("/api/proxy")
 def api_proxy():
@@ -362,7 +413,6 @@ def api_proxy():
         )
     except Exception as e:
         return f"Proxy failed: {e}", 502
-
 
 @app.route("/api/ytdlp")
 def api_ytdlp():
@@ -410,253 +460,11 @@ def api_ytdlp():
                 pass
             return response
 
-        return send_file(
-            target,
-            as_attachment=True,
-            download_name=f"quibbles_media{ext}"
-        )
+        return send_file(target, as_attachment=True, download_name=f"quibbles_media{ext}")
     except Exception as e:
         shutil.rmtree(tmpdir, ignore_errors=True)
         return f"yt-dlp failed: {e}", 502
 
-
-HTML_PAGE = r"""
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Quibbles Media Saver</title>
-<style>
-  :root { --green: #10b981; --bg: #0f172a; --card: #1e293b; --text: #f1f5f9; --muted: #94a3b8; }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; padding: 16px;
-    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    background: var(--bg); color: var(--text);
-  }
-  .wrap { max-width: 560px; margin: 0 auto; }
-  h1 { font-size: 22px; margin: 0 0 4px; }
-  .sub { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
-  .card {
-    background: var(--card);
-    border-radius: 14px;
-    padding: 14px;
-    margin-bottom: 14px;
-    border: 1px solid #334155;
-  }
-  input[type="url"] {
-    width: 100%;
-    padding: 12px;
-    border-radius: 10px;
-    border: 1px solid #475569;
-    background: #0f172a;
-    color: var(--text);
-    font-size: 15px;
-    outline: none;
-  }
-  .row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-  button, a.btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: 11px 14px;
-    border-radius: 10px;
-    border: none;
-    font-weight: 600;
-    font-size: 14px;
-    cursor: pointer;
-    text-decoration: none;
-  }
-  .primary { background: var(--green); color: #052e16; flex: 1; }
-  .secondary { background: #334155; color: var(--text); }
-  button:disabled { opacity: 0.6; cursor: not-allowed; }
-  .msg { font-size: 13px; margin-top: 10px; color: var(--muted); word-break: break-word; }
-  .media-item {
-    background: #0f172a;
-    border: 1px solid #334155;
-    border-radius: 12px;
-    padding: 10px;
-    margin-top: 10px;
-  }
-  .badge {
-    display: inline-block;
-    font-size: 11px;
-    padding: 3px 8px;
-    border-radius: 999px;
-    background: #064e3b;
-    color: #6ee7b7;
-    margin-bottom: 6px;
-    text-transform: uppercase;
-  }
-  .badge.hls { background: #4c1d95; color: #ddd6fe; }
-  .badge.image { background: #1e3a8a; color: #bfdbfe; }
-  .url-box {
-    font-size: 11px;
-    color: var(--muted);
-    word-break: break-all;
-    margin-bottom: 8px;
-  }
-  video, img.preview {
-    width: 100%;
-    max-height: 320px;
-    border-radius: 10px;
-    background: #000;
-    margin-bottom: 8px;
-  }
-  .hidden { display: none; }
-  details { font-size: 12px; color: var(--muted); margin-top: 10px; }
-  pre {
-    white-space: pre-wrap;
-    word-break: break-all;
-    background: #020617;
-    padding: 10px;
-    border-radius: 8px;
-    max-height: 220px;
-    overflow: auto;
-  }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h1>Quibbles Media Saver</h1>
-  <div class="sub">Paste a public Quibbles post link and download its photo/video.</div>
-
-  <div class="card">
-    <input id="postUrl" type="url" placeholder="https://quibblesapp.com/post/..." />
-    <div class="row">
-      <button class="secondary" onclick="pasteLink()">Paste</button>
-      <button id="fetchBtn" class="primary" onclick="fetchMedia()">Fetch Media</button>
-    </div>
-    <div id="status" class="msg"></div>
-  </div>
-
-  <div id="resultCard" class="card hidden">
-    <div id="postTitle" style="font-weight:600; margin-bottom:6px;"></div>
-    <div id="postDesc" class="msg" style="margin-top:0;"></div>
-    <div id="mediaList"></div>
-    <div id="hlsBox" class="row hidden">
-      <a id="ytdlpBtn" class="btn primary" href="#">Download via Server (HLS/Merge)</a>
-    </div>
-    <details>
-      <summary>Show debug info</summary>
-      <pre id="debugBox"></pre>
-    </details>
-  </div>
-</div>
-
-<script>
-async function pasteLink() {
-  try {
-    const text = await navigator.clipboard.readText();
-    document.getElementById("postUrl").value = text.trim();
-  } catch (e) {
-    alert("Clipboard permission denied. Please paste manually.");
-  }
-}
-
-function esc(s) {
-  return String(s || "").replace(/[&<>"']/g, m => ({
-    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
-  }[m]));
-}
-
-async function fetchMedia() {
-  const url = document.getElementById("postUrl").value.trim();
-  const status = document.getElementById("status");
-  const resultCard = document.getElementById("resultCard");
-  const mediaList = document.getElementById("mediaList");
-  const debugBox = document.getElementById("debugBox");
-  const hlsBox = document.getElementById("hlsBox");
-  const fetchBtn = document.getElementById("fetchBtn");
-
-  if (!url) {
-    status.textContent = "Please paste a Quibbles post link first.";
-    return;
-  }
-
-  fetchBtn.disabled = true;
-  status.textContent = "Fetching media...";
-  resultCard.classList.add("hidden");
-  mediaList.innerHTML = "";
-  hlsBox.classList.add("hidden");
-
-  try {
-    const res = await fetch("/api/extract", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({url})
-    });
-    const data = await res.json();
-    debugBox.textContent = JSON.stringify(data, null, 2);
-
-    if (!data.ok) {
-      status.textContent = data.error || "Failed to fetch.";
-      resultCard.classList.remove("hidden");
-      return;
-    }
-
-    status.textContent = data.media.length
-      ? `Found ${data.media.length} media item(s).`
-      : "No media links found. Open debug info below.";
-
-    document.getElementById("postTitle").textContent = data.title || "Quibbles Post";
-    document.getElementById("postDesc").textContent = data.description || "";
-    resultCard.classList.remove("hidden");
-
-    const pageUrlEnc = encodeURIComponent(data.post_url);
-    document.getElementById("ytdlpBtn").href = `/api/ytdlp?url=${pageUrlEnc}`;
-
-    if (data.has_hls) {
-      hlsBox.classList.remove("hidden");
-    }
-
-    data.media.forEach((m, idx) => {
-      const div = document.createElement("div");
-      div.className = "media-item";
-
-      const badgeClass = m.type === "image" ? "badge image" : (m.type === "hls" ? "badge hls" : "badge");
-      const label = m.type === "video" ? "VIDEO" : (m.type === "hls" ? "HLS STREAM" : (m.type === "image" ? "IMAGE" : "FILE"));
-
-      let previewHtml = "";
-      const proxyUrl = `/api/proxy?url=${encodeURIComponent(m.url)}`;
-      if (m.type === "image") {
-        previewHtml = `<img class="preview" src="${proxyUrl}" alt="preview" />`;
-      } else if (m.type === "video") {
-        previewHtml = `<video controls playsinline src="${proxyUrl}"></video>`;
-      }
-
-      const filename = `quibbles_${Date.now()}_${idx + 1}${m.type === "image" ? ".jpg" : ".mp4"}`;
-      const dlUrl = `/api/download?url=${encodeURIComponent(m.url)}&filename=${encodeURIComponent(filename)}`;
-
-      div.innerHTML = `
-        <div class="${badgeClass}">${label}</div>
-        ${previewHtml}
-        <div class="url-box">${esc(m.url)}</div>
-        <div class="row">
-          <a class="btn primary" href="${dlUrl}">Download ${idx + 1}</a>
-          <a class="btn secondary" href="${esc(m.url)}" target="_blank" rel="noopener">Open Source</a>
-        </div>
-      `;
-      mediaList.appendChild(div);
-    });
-  } catch (e) {
-    status.textContent = "Error: " + e.message;
-  } finally {
-    fetchBtn.disabled = false;
-  }
-}
-</script>
-</body>
-</html>
-"""
-
-
-@app.route("/")
-def index():
-    return render_template_string(HTML_PAGE)
-
-
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
+    port = int(os.environ.get("PORT", 8000))
     app.run(host="0.0.0.0", port=port, debug=False)
