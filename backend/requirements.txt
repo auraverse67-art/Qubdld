@@ -4,3 +4,4 @@ requests==2.32.3
 beautifulsoup4==4.12.3
 yt-dlp==2024.12.13
 imageio-ffmpeg==0.5.1
+playwright==1.49.0
