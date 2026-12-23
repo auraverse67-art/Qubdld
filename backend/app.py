@@ -57,7 +57,6 @@ AUTHOR_BLACKLIST = {
     "follow", "following", "followers", "post", "posts", "more",
 }
 
-# ---------- tiny in-memory TTL cache ----------
 _EXTRACT_CACHE = {}
 _CACHE_TTL = 180
 _cache_lock = Lock()
@@ -89,8 +88,11 @@ def cache_set(key, val):
 @app.after_request
 def add_cors_headers(response):
     response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS, HEAD"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Range"
+    response.headers["Access-Control-Expose-Headers"] = (
+        "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, Content-Type, ETag"
+    )
     return response
 
 
@@ -314,8 +316,6 @@ def extract_author_from_html(html: str, meta: dict):
 # ---------------- OPTIMIZED PLAYWRIGHT ----------------
 
 def extract_media_with_playwright(post_url: str):
-    """Fast capture: blocks heavy assets, exits as soon as a media URL is seen.
-    Returns (media_list, body_text, rendered_html)."""
     if not PLAYWRIGHT_AVAILABLE:
         return [], "", ""
 
@@ -584,8 +584,68 @@ def api_extract():
     return jsonify(out)
 
 
-@app.route("/api/download")
+# ---------- RESUME-CAPABLE DOWNLOAD + PROXY ----------
+
+def stream_upstream(media_url: str, as_attachment: bool, filename: str):
+    """Forward Range headers and Content-Length so browsers can show total size
+    and resume downloads after pauses or network drops."""
+    req_headers = dict(HEADERS)
+    client_range = request.headers.get("Range")
+    if client_range:
+        req_headers["Range"] = client_range
+
+    upstream = requests.get(
+        media_url,
+        headers=req_headers,
+        stream=True,
+        timeout=(15, 60),
+        allow_redirects=True,
+    )
+    upstream.raise_for_status()
+
+    status = upstream.status_code  # 200 or 206
+    content_type = upstream.headers.get("Content-Type", "application/octet-stream")
+    content_length = upstream.headers.get("Content-Length")
+    content_range = upstream.headers.get("Content-Range")
+    accept_ranges = upstream.headers.get("Accept-Ranges", "bytes")
+    etag = upstream.headers.get("ETag")
+    last_mod = upstream.headers.get("Last-Modified")
+
+    headers = {
+        "Content-Type": content_type,
+        "Accept-Ranges": accept_ranges,
+        "Cache-Control": "no-store",
+    }
+    if content_length:
+        headers["Content-Length"] = content_length
+    if content_range:
+        headers["Content-Range"] = content_range
+    if etag:
+        headers["ETag"] = etag
+    if last_mod:
+        headers["Last-Modified"] = last_mod
+    if as_attachment:
+        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+
+    def generate():
+        try:
+            for chunk in upstream.iter_content(chunk_size=131072):
+                if chunk:
+                    yield chunk
+        finally:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+
+    return Response(generate(), status=status, headers=headers)
+
+
+@app.route("/api/download", methods=["GET", "HEAD", "OPTIONS"])
 def api_download():
+    if request.method == "OPTIONS":
+        return "", 204
+
     media_url = request.args.get("url", "").strip()
     filename = request.args.get("filename", "").strip()
 
@@ -602,50 +662,44 @@ def api_download():
 
     filename = re.sub(r'[^a-zA-Z0-9._-]', '_', filename)
 
-    try:
-        upstream = requests.get(
-            media_url, headers=HEADERS, stream=True, timeout=30, allow_redirects=True
-        )
-        upstream.raise_for_status()
-
-        def generate():
-            for chunk in upstream.iter_content(chunk_size=65536):
-                if chunk:
-                    yield chunk
-
-        return Response(
-            generate(),
-            headers={
+    if request.method == "HEAD":
+        # Probe upstream size so Chrome shows exact MB before/while downloading
+        try:
+            req_headers = dict(HEADERS)
+            r = requests.head(media_url, headers=req_headers, timeout=20, allow_redirects=True)
+            r.raise_for_status()
+            headers = {
+                "Accept-Ranges": r.headers.get("Accept-Ranges", "bytes"),
+                "Cache-Control": "no-store",
                 "Content-Disposition": f'attachment; filename="{filename}"',
-                "Content-Type": upstream.headers.get("Content-Type", "application/octet-stream"),
             }
-        )
+            if r.headers.get("Content-Length"):
+                headers["Content-Length"] = r.headers["Content-Length"]
+            if r.headers.get("Content-Type"):
+                headers["Content-Type"] = r.headers["Content-Type"]
+            if r.headers.get("ETag"):
+                headers["ETag"] = r.headers["ETag"]
+            return ("", 200, headers)
+        except Exception:
+            return ("", 200, {"Accept-Ranges": "bytes"})
+
+    try:
+        return stream_upstream(media_url, as_attachment=True, filename=filename)
     except Exception as e:
         return f"Download failed: {e}", 502
 
 
-@app.route("/api/proxy")
+@app.route("/api/proxy", methods=["GET", "HEAD", "OPTIONS"])
 def api_proxy():
+    if request.method == "OPTIONS":
+        return "", 204
+
     media_url = request.args.get("url", "").strip()
     if not media_url or not is_safe_remote_url(media_url):
         return "Invalid media URL", 400
 
     try:
-        upstream = requests.get(media_url, headers=HEADERS, stream=True, timeout=30)
-        upstream.raise_for_status()
-
-        def generate():
-            for chunk in upstream.iter_content(chunk_size=65536):
-                if chunk:
-                    yield chunk
-
-        return Response(
-            generate(),
-            headers={
-                "Content-Type": upstream.headers.get("Content-Type", "application/octet-stream"),
-                "Cache-Control": "no-store",
-            }
-        )
+        return stream_upstream(media_url, as_attachment=False, filename="")
     except Exception as e:
         return f"Proxy failed: {e}", 502
 
