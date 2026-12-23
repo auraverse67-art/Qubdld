@@ -252,6 +252,75 @@ def extract_meta_info(html: str):
     return {"title": title, "description": desc}
 
 
+# ---------------- THUMBNAIL EXTRACTION (PATCHED) ----------------
+
+def extract_thumbnail_from_html(html: str, base_url: str) -> str:
+    soup = BeautifulSoup(html, "html.parser")
+    candidates = []
+
+    def add(u):
+        if u and isinstance(u, str):
+            full = urljoin(base_url, u.strip())
+            if full.startswith(("http://", "https://")) and full not in candidates:
+                candidates.append(full)
+
+    # 1) JSON blocks: post-specific keys
+    for script in soup.find_all("script"):
+        text = script.string or script.get_text() or ""
+        if not text.strip():
+            continue
+        for key in ("poster", "thumbnail", "thumb", "posterUrl", "poster_url", "image", "cover"):
+            for m in re.finditer(r'"%s"\s*:\s*"([^"]+)"' % key, text):
+                add(m.group(1).replace("\\/", "/"))
+
+    # 2) Derived poster/thumb files
+    unescaped = html.replace("\\/", "/").replace("\\u0026", "&")
+    for m in re.finditer(
+        r'https?://[^\s"\'<>\\]+/derived/[^\s"\'<>\\]+/(?:poster|thumb|thumbnail)[^\s"\'<>\\]*',
+        unescaped,
+        re.I
+    ):
+        add(m.group(0))
+
+    # 3) <video poster="">
+    for v in soup.find_all("video"):
+        if v.get("poster"):
+            add(v["poster"])
+
+    # 4) og:image / twitter:image, but skip community icons
+    for prop in ("og:image", "og:image:url", "og:image:secure_url", "twitter:image"):
+        tag = soup.find("meta", property=prop) or soup.find("meta", attrs={"name": prop})
+        if tag and tag.get("content"):
+            u = tag["content"]
+            if "/communities/" not in u and "icon-" not in u:
+                add(u)
+
+    # 5) Last resort: non-avatar image
+    if not candidates:
+        for m in re.finditer(r'https?://[^\s"\'<>\\]+\.(?:jpg|jpeg|png|webp)(?:\?[^\s"\'<>\\]*)?', unescaped, re.I):
+            u = m.group(0)
+            if "/communities/" in u or "icon-" in u or "avatar" in u.lower():
+                continue
+            add(u)
+
+    def score(u):
+        low = u.lower()
+        if "/derived/" in low and ("poster" in low or "thumb" in low):
+            return 0
+        if "/derived/" in low:
+            return 1
+        if "/communities/" in low or "icon-" in low:
+            return 5
+        if "avatar" in low:
+            return 6
+        return 3
+
+    if not candidates:
+        return ""
+    candidates.sort(key=score)
+    return candidates[0]
+
+
 # ---------------- AUTHOR EXTRACTION ----------------
 
 def extract_author_from_text(text):
@@ -527,6 +596,7 @@ def api_extract():
     media = extract_media_from_html(html, url)
     meta = extract_meta_info(html)
     author = extract_author_from_html(html, meta)
+    thumbnail = extract_thumbnail_from_html(html, url)
 
     has_video = any(m["type"] in ("video", "hls") for m in media)
     pw_text = ""
@@ -548,6 +618,8 @@ def api_extract():
                 meta["title"] = pw_meta["title"]
             if not meta.get("description") and pw_meta.get("description"):
                 meta["description"] = pw_meta["description"]
+            if not thumbnail:
+                thumbnail = extract_thumbnail_from_html(pw_html, url)
         has_video = any(m["type"] in ("video", "hls") for m in media)
 
     if not has_video:
@@ -559,7 +631,7 @@ def api_extract():
 
     if not author and pw_text:
         author = extract_author_from_text(pw_text)
-    if not author and PLAYWRIGHT_AVAILABLE and not pw_text:
+    if not author and PLAYWRIGHT_AVAILABLE:
         author = fetch_author_with_playwright(url)
 
     order = {"video": 0, "hls": 0, "image": 1, "file": 2}
@@ -572,6 +644,7 @@ def api_extract():
         "title": meta.get("title", ""),
         "description": meta.get("description", ""),
         "author": author,
+        "thumbnail": thumbnail,
         "media": media,
         "has_hls": has_hls,
         "ffmpeg_available": bool(FFMPEG_PATH),
@@ -587,8 +660,6 @@ def api_extract():
 # ---------- RESUME-CAPABLE DOWNLOAD + PROXY ----------
 
 def stream_upstream(media_url: str, as_attachment: bool, filename: str):
-    """Forward Range headers and Content-Length so browsers can show total size
-    and resume downloads after pauses or network drops."""
     req_headers = dict(HEADERS)
     client_range = request.headers.get("Range")
     if client_range:
@@ -603,13 +674,21 @@ def stream_upstream(media_url: str, as_attachment: bool, filename: str):
     )
     upstream.raise_for_status()
 
-    status = upstream.status_code  # 200 or 206
+    status = upstream.status_code
     content_type = upstream.headers.get("Content-Type", "application/octet-stream")
     content_length = upstream.headers.get("Content-Length")
     content_range = upstream.headers.get("Content-Range")
     accept_ranges = upstream.headers.get("Accept-Ranges", "bytes")
     etag = upstream.headers.get("ETag")
     last_mod = upstream.headers.get("Last-Modified")
+
+    if not content_length and not content_range:
+        try:
+            h = requests.head(media_url, headers=HEADERS, timeout=15, allow_redirects=True)
+            if h.headers.get("Content-Length"):
+                content_length = h.headers["Content-Length"]
+        except Exception:
+            pass
 
     headers = {
         "Content-Type": content_type,
@@ -663,10 +742,8 @@ def api_download():
     filename = re.sub(r'[^a-zA-Z0-9._-]', '_', filename)
 
     if request.method == "HEAD":
-        # Probe upstream size so Chrome shows exact MB before/while downloading
         try:
-            req_headers = dict(HEADERS)
-            r = requests.head(media_url, headers=req_headers, timeout=20, allow_redirects=True)
+            r = requests.head(media_url, headers=HEADERS, timeout=20, allow_redirects=True)
             r.raise_for_status()
             headers = {
                 "Accept-Ranges": r.headers.get("Accept-Ranges", "bytes"),
