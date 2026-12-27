@@ -55,11 +55,29 @@ AUTHOR_BLACKLIST = {
     "quibbles", "anonymous", "null", "undefined", "log", "save",
     "views", "votes", "likes", "comments", "share", "reply",
     "follow", "following", "followers", "post", "posts", "more",
+    "user", "profile", "admin", "quibblesapp"
 }
+
+HEX_ID_RE = re.compile(r'^[a-f0-9]{16,}$', re.I)
 
 _EXTRACT_CACHE = {}
 _CACHE_TTL = 180
 _cache_lock = Lock()
+
+
+def is_bad_author(val):
+    if not val:
+        return True
+    v = str(val).strip().lstrip("@")
+    if not v or v.lower() in AUTHOR_BLACKLIST:
+        return True
+    if HEX_ID_RE.match(v):
+        return True
+    if re.match(r'^\d+$', v):
+        return True
+    if len(v) > 20 and not re.search(r'[_.\-]', v):
+        return True
+    return False
 
 
 def cache_get(key):
@@ -142,7 +160,10 @@ def classify_media(url: str) -> str:
 
 def looks_like_avatar(url: str) -> bool:
     low = url.lower()
-    return any(k in low for k in ("avatar", "/icons/", "emoji", "favicon", "logo", "poster-"))
+    return any(k in low for k in (
+        "avatar", "/icons/", "icon-", "/communities/",
+        "emoji", "favicon", "logo"
+    ))
 
 
 def walk_json_for_media(obj, found, depth=0):
@@ -252,42 +273,84 @@ def extract_meta_info(html: str):
     return {"title": title, "description": desc}
 
 
-# ---------------- THUMBNAIL EXTRACTION (PATCHED) ----------------
+# ---------------- THUMBNAIL (tied to current video's /derived/<id>/) ----------------
 
-def extract_thumbnail_from_html(html: str, base_url: str) -> str:
+def extract_thumbnail_from_html(html: str, base_url: str, video_url: str = "") -> str:
     soup = BeautifulSoup(html, "html.parser")
     candidates = []
 
+    mpid = re.search(r'/post/([a-zA-Z0-9]+)', base_url or "")
+    post_id = mpid.group(1) if mpid else ""
+
+    media_dir_id = ""
+    if video_url:
+        md = re.search(r'/derived/([a-f0-9]+)/', video_url, re.I)
+        if md:
+            media_dir_id = md.group(1)
+    if not media_dir_id:
+        md = re.search(r'/derived/([a-f0-9]+)/video-', html.replace("\\/", "/"), re.I)
+        if md:
+            media_dir_id = md.group(1)
+
     def add(u):
         if u and isinstance(u, str):
-            full = urljoin(base_url, u.strip())
+            full = urljoin(base_url, u.strip().replace("\\/", "/"))
             if full.startswith(("http://", "https://")) and full not in candidates:
                 candidates.append(full)
 
-    # 1) JSON blocks: post-specific keys
+    unescaped = html.replace("\\/", "/").replace("\\u0026", "&")
+
+    # 1) Prefer files inside the same /derived/<media_dir_id>/ as the video
+    if media_dir_id:
+        for m in re.finditer(
+            r'https?://[^\s"\'<>\\]+/derived/%s/[^\s"\'<>\\]+' % re.escape(media_dir_id),
+            unescaped, re.I
+        ):
+            u = m.group(0)
+            if re.search(r'\.(jpg|jpeg|png|webp)(\?|$)', u, re.I):
+                add(u)
+
+    # 2) Same post id folder
+    if post_id:
+        for m in re.finditer(
+            r'https?://[^\s"\'<>\\]+/derived/%s/[^\s"\'<>\\]+' % re.escape(post_id),
+            unescaped, re.I
+        ):
+            u = m.group(0)
+            if re.search(r'\.(jpg|jpeg|png|webp)(\?|$)', u, re.I):
+                add(u)
+
+    # 3) JSON scripts (poster/thumbnail keys)
     for script in soup.find_all("script"):
         text = script.string or script.get_text() or ""
         if not text.strip():
             continue
+        clean_text = text.replace("\\/", "/")
+        if media_dir_id and media_dir_id in clean_text:
+            for m in re.finditer(
+                r'https?://[^\s"\'<>\\]+/derived/%s/[^\s"\'<>\\]+' % re.escape(media_dir_id),
+                clean_text, re.I
+            ):
+                u = m.group(0)
+                if re.search(r'\.(jpg|jpeg|png|webp)(\?|$)', u, re.I):
+                    add(u)
         for key in ("poster", "thumbnail", "thumb", "posterUrl", "poster_url", "image", "cover"):
             for m in re.finditer(r'"%s"\s*:\s*"([^"]+)"' % key, text):
                 add(m.group(1).replace("\\/", "/"))
 
-    # 2) Derived poster/thumb files
-    unescaped = html.replace("\\/", "/").replace("\\u0026", "&")
+    # 4) Any derived poster/thumb
     for m in re.finditer(
         r'https?://[^\s"\'<>\\]+/derived/[^\s"\'<>\\]+/(?:poster|thumb|thumbnail)[^\s"\'<>\\]*',
-        unescaped,
-        re.I
+        unescaped, re.I
     ):
         add(m.group(0))
 
-    # 3) <video poster="">
+    # 5) <video poster="">
     for v in soup.find_all("video"):
         if v.get("poster"):
             add(v["poster"])
 
-    # 4) og:image / twitter:image, but skip community icons
+    # 6) og:image / twitter:image unless community icon
     for prop in ("og:image", "og:image:url", "og:image:secure_url", "twitter:image"):
         tag = soup.find("meta", property=prop) or soup.find("meta", attrs={"name": prop})
         if tag and tag.get("content"):
@@ -295,7 +358,7 @@ def extract_thumbnail_from_html(html: str, base_url: str) -> str:
             if "/communities/" not in u and "icon-" not in u:
                 add(u)
 
-    # 5) Last resort: non-avatar image
+    # 7) Last resort non-avatar image
     if not candidates:
         for m in re.finditer(r'https?://[^\s"\'<>\\]+\.(?:jpg|jpeg|png|webp)(?:\?[^\s"\'<>\\]*)?', unescaped, re.I):
             u = m.group(0)
@@ -305,6 +368,10 @@ def extract_thumbnail_from_html(html: str, base_url: str) -> str:
 
     def score(u):
         low = u.lower()
+        if media_dir_id and ("/derived/" + media_dir_id.lower() + "/") in low:
+            return -3
+        if post_id and ("/derived/" + post_id.lower() + "/") in low:
+            return -2
         if "/derived/" in low and ("poster" in low or "thumb" in low):
             return 0
         if "/derived/" in low:
@@ -321,7 +388,7 @@ def extract_thumbnail_from_html(html: str, base_url: str) -> str:
     return candidates[0]
 
 
-# ---------------- AUTHOR EXTRACTION ----------------
+# ---------------- AUTHOR (visible text first, reject hex IDs) ----------------
 
 def extract_author_from_text(text):
     if not text:
@@ -329,7 +396,7 @@ def extract_author_from_text(text):
     m = AUTHOR_TIME_REGEX.search(text)
     if m:
         val = m.group(1).strip().lstrip("@")
-        if val and val.lower() not in AUTHOR_BLACKLIST:
+        if not is_bad_author(val):
             return "@" + val
     return ""
 
@@ -337,36 +404,48 @@ def extract_author_from_text(text):
 def extract_author_from_html(html: str, meta: dict):
     soup = BeautifulSoup(html, "html.parser")
 
+    script_texts = []
     for script in soup.find_all("script"):
-        text = script.string or script.get_text() or ""
-        if not text.strip():
-            continue
-        for key in ("author", "username", "user", "handle", "creator"):
-            m = re.search(r'"%s"\s*:\s*"([@A-Za-z0-9_.-]{2,40})"' % key, text, re.I)
-            if m:
-                val = m.group(1).strip().lstrip("@")
-                if val and val.lower() not in AUTHOR_BLACKLIST:
-                    return "@" + val
-        found = extract_author_from_text(text)
-        if found:
-            return found
+        t = script.string or script.get_text() or ""
+        if t.strip():
+            script_texts.append(t)
 
+    # 1) profile links
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        m = re.search(r'/(?:@|u/|user/|profile/)([A-Za-z0-9_.-]{2,30})', href)
+        if m and not is_bad_author(m.group(1)):
+            return "@" + m.group(1)
+
+    # 2) data attributes
     for tag in soup.find_all(attrs=True):
         for attr, val in tag.attrs.items():
             al = attr.lower()
             if al in ("data-author", "data-username", "data-user", "data-creator"):
                 v = val if isinstance(val, str) else ""
                 v = v.strip().lstrip("@")
-                if v and re.match(r'^[A-Za-z0-9_.-]{2,30}$', v) and v.lower() not in AUTHOR_BLACKLIST:
+                if not is_bad_author(v):
                     return "@" + v
 
+    # 3) visible text FIRST ("jst_erl · 6h")
     for tag in soup(["script", "style", "noscript"]):
         tag.decompose()
-
     visible = soup.get_text(" ", strip=True)
     found = extract_author_from_text(visible)
     if found:
         return found
+
+    # 4) JSON scripts (reject hex IDs / long numeric)
+    for text in script_texts:
+        for key in ("author", "username", "handle", "creator", "user"):
+            m = re.search(r'"%s"\s*:\s*"([@A-Za-z0-9_.-]{2,40})"' % key, text, re.I)
+            if m:
+                val = m.group(1).strip().lstrip("@")
+                if not is_bad_author(val):
+                    return "@" + val
+        found = extract_author_from_text(text)
+        if found:
+            return found
 
     combined = (meta.get("description") or "") + " " + (meta.get("title") or "")
     found = extract_author_from_text(combined)
@@ -374,15 +453,13 @@ def extract_author_from_html(html: str, meta: dict):
         return found
 
     m = re.search(r'(?:by|posted by|author[: ]+)\s*@?([A-Za-z0-9_.-]{2,30})', combined, re.I)
-    if m:
-        val = m.group(1).strip()
-        if val.lower() not in AUTHOR_BLACKLIST:
-            return "@" + val
+    if m and not is_bad_author(m.group(1)):
+        return "@" + m.group(1)
 
     return ""
 
 
-# ---------------- OPTIMIZED PLAYWRIGHT ----------------
+# ---------------- PLAYWRIGHT FALLBACKS ----------------
 
 def extract_media_with_playwright(post_url: str):
     if not PLAYWRIGHT_AVAILABLE:
@@ -596,7 +673,15 @@ def api_extract():
     media = extract_media_from_html(html, url)
     meta = extract_meta_info(html)
     author = extract_author_from_html(html, meta)
-    thumbnail = extract_thumbnail_from_html(html, url)
+
+    def first_video_url(m_list):
+        for m in m_list:
+            if m.get("type") in ("video", "hls") and m.get("url"):
+                return m["url"]
+        return ""
+
+    video_url = first_video_url(media)
+    thumbnail = extract_thumbnail_from_html(html, url, video_url)
 
     has_video = any(m["type"] in ("video", "hls") for m in media)
     pw_text = ""
@@ -618,8 +703,10 @@ def api_extract():
                 meta["title"] = pw_meta["title"]
             if not meta.get("description") and pw_meta.get("description"):
                 meta["description"] = pw_meta["description"]
-            if not thumbnail:
-                thumbnail = extract_thumbnail_from_html(pw_html, url)
+            video_url = first_video_url(media) or video_url
+            better_thumb = extract_thumbnail_from_html(pw_html, url, video_url)
+            if better_thumb:
+                thumbnail = better_thumb
         has_video = any(m["type"] in ("video", "hls") for m in media)
 
     if not has_video:
